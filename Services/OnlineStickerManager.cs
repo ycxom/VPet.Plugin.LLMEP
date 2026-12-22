@@ -1,12 +1,9 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
-using System.Windows.Media.Imaging;
 using VPet.Plugin.LLMEP.Utils;
-using VPet_Simulator.Windows.Interface;
 
 namespace VPet.Plugin.LLMEP.Services
 {
@@ -17,91 +14,77 @@ namespace VPet.Plugin.LLMEP.Services
     public class OnlineStickerManager : IDisposable
     {
         private readonly ImageMgr _imageMgr;
-        private readonly OnlineStickerService _stickerService;
-        private readonly OnlineStickerImageCache _imageCache;
+        private sealed record Server(OnlineStickerService Service, OnlineStickerImageCache Cache, string? CacheScope);
+
+        private readonly object _configurationLock = new();
+        private volatile Server? _server;
+        private bool _disposed;
         private readonly Random _random;
-        private List<string>? _availableTags;
-        private DateTime _tagsLastUpdate = DateTime.MinValue;
 
         // 配置参数
-        public bool IsEnabled { get; set; } = false;
-        public bool UseBuiltInCredentials { get; set; } = true;
-        public string ServiceUrl { get; set; } = "";
-        public string ApiKey { get; set; } = "";
-        public int TagCount { get; set; } = 10;
-        public int CacheDurationMinutes { get; set; } = 5;
-        public int DisplayDurationSeconds { get; set; } = 6;
+        public bool IsEnabled { get; private set; }
+        public bool UseBuiltInCredentials { get; private set; }
+        public string ServiceUrl { get; private set; } = "";
+        public string ApiKey { get; private set; } = "";
+        public int TagCount { get; private set; }
+        public int CacheDurationMinutes { get; private set; }
+        public int DisplayDurationSeconds { get; private set; }
 
-        public OnlineStickerManager(ImageMgr imageMgr)
+        public OnlineStickerManager(ImageMgr imageMgr) : this(imageMgr, new OnlineStickerSettings())
+        {
+        }
+
+        internal OnlineStickerManager(ImageMgr imageMgr, OnlineStickerSettings settings)
         {
             _imageMgr = imageMgr ?? throw new ArgumentNullException(nameof(imageMgr));
-            _imageCache = new OnlineStickerImageCache();
             _random = new Random();
-
-            // 身份与鉴权头由本 MOD 自带的鉴权通道补齐，这里只给业务地址和凭证。
-            _stickerService = new OnlineStickerService(
-                GetEffectiveServiceUrl(),
-                GetEffectiveApiKey(),
-                UseBuiltInCredentials
-            );
+            UpdateConfiguration(settings);
 
             Logger.Info("OnlineStickerManager", "在线表情包管理器已初始化");
         }
 
         /// <summary>
-        /// 获取有效的服务地址
-        /// </summary>
-        private string GetEffectiveServiceUrl()
-        {
-            if (UseBuiltInCredentials)
-            {
-                return OnlineStickerCredentials.GetBuiltInServiceUrl();
-            }
-            return ServiceUrl;
-        }
-
-        /// <summary>
-        /// 获取有效的 API Key
-        /// </summary>
-        private string GetEffectiveApiKey()
-        {
-            if (UseBuiltInCredentials)
-            {
-                return OnlineStickerCredentials.GetBuiltInApiKey();
-            }
-            return ApiKey;
-        }
-
-        /// <summary>
         /// 更新配置
         /// </summary>
+        internal void UpdateConfiguration(OnlineStickerSettings settings)
+            => UpdateConfiguration(settings.IsEnabled, settings.UseBuiltInCredentials, settings.ServiceUrl,
+                settings.ApiKey, settings.TagCount, settings.CacheDurationMinutes, settings.DisplayDurationSeconds);
+
         public void UpdateConfiguration(bool isEnabled, bool useBuiltInCredentials,
             string serviceUrl, string apiKey, int tagCount, int cacheDurationMinutes, int displayDurationSeconds)
         {
-            bool serviceChanged = UseBuiltInCredentials != useBuiltInCredentials ||
-                                 ServiceUrl != serviceUrl ||
-                                 ApiKey != apiKey;
-
-            IsEnabled = isEnabled;
-            UseBuiltInCredentials = useBuiltInCredentials;
-            ServiceUrl = serviceUrl;
-            ApiKey = apiKey;
-            TagCount = Math.Max(1, Math.Min(100, tagCount));
-            CacheDurationMinutes = Math.Max(1, cacheDurationMinutes);
-            DisplayDurationSeconds = Math.Max(1, Math.Min(60, displayDurationSeconds));
-
-            if (serviceChanged)
+            var normalizedUrl = OnlineStickerService.NormalizeServiceUrl(serviceUrl);
+            apiKey = apiKey?.Trim() ?? "";
+            Server? retired = null;
+            lock (_configurationLock)
             {
-                Logger.Info("OnlineStickerManager", "服务配置已更改，重新初始化服务");
-                // 重新创建服务实例
-                _stickerService?.Dispose();
-                // 这里需要重新初始化 _stickerService，但由于构造函数的复杂性，暂时记录日志
-                Logger.Warning("OnlineStickerManager", "服务重新初始化需要重启插件才能生效");
+                if (_disposed) return;
 
-                // 清除缓存
-                _availableTags = null;
-                _tagsLastUpdate = DateTime.MinValue;
+                var server = _server;
+                if (server is null || UseBuiltInCredentials != useBuiltInCredentials ||
+                    (!useBuiltInCredentials && (ServiceUrl != normalizedUrl || ApiKey != apiKey)))
+                {
+                    string? cacheScope = useBuiltInCredentials ? null : normalizedUrl;
+                    var cache = server is not null && server.CacheScope == cacheScope
+                        ? server.Cache : new OnlineStickerImageCache(cacheScope);
+                    var service = new OnlineStickerService(
+                        useBuiltInCredentials ? OnlineStickerCredentials.GetBuiltInServiceUrl() : serviceUrl,
+                        useBuiltInCredentials ? OnlineStickerCredentials.GetBuiltInApiKey() : apiKey,
+                        useBuiltInCredentials);
+                    retired = server;
+                    server = new Server(service, cache, cacheScope);
+                }
+
+                UseBuiltInCredentials = useBuiltInCredentials;
+                ServiceUrl = normalizedUrl;
+                ApiKey = apiKey;
+                TagCount = Math.Clamp(tagCount, 1, 100);
+                CacheDurationMinutes = Math.Max(1, cacheDurationMinutes);
+                DisplayDurationSeconds = Math.Clamp(displayDurationSeconds, 1, 60);
+                IsEnabled = isEnabled;
+                _server = server;
             }
+            retired?.Service.Dispose();
 
             Logger.Info("OnlineStickerManager", $"配置已更新: 启用={IsEnabled}, 内置凭证={UseBuiltInCredentials}, 标签数量={TagCount}");
         }
@@ -111,7 +94,8 @@ namespace VPet.Plugin.LLMEP.Services
         /// </summary>
         public async Task<bool> TestConnectionAsync()
         {
-            if (!IsEnabled)
+            var server = _server;
+            if (!IsEnabled || server is null)
             {
                 Logger.Warning("OnlineStickerManager", "在线表情包功能未启用");
                 return false;
@@ -120,7 +104,8 @@ namespace VPet.Plugin.LLMEP.Services
             try
             {
                 Logger.Info("OnlineStickerManager", "开始测试服务连接");
-                bool result = await _stickerService.HealthCheckAsync();
+                bool result = await server.Service.HealthCheckAsync();
+                if (server != _server) return false;
 
                 if (result)
                 {
@@ -128,7 +113,7 @@ namespace VPet.Plugin.LLMEP.Services
                 }
                 else
                 {
-                    Logger.Warning("OnlineStickerManager", $"服务连接测试失败: {_stickerService.LastError}");
+                    Logger.Warning("OnlineStickerManager", $"服务连接测试失败: {server.Service.LastError}");
                 }
 
                 return result;
@@ -143,9 +128,11 @@ namespace VPet.Plugin.LLMEP.Services
         /// <summary>
         /// 获取可用标签列表
         /// </summary>
-        public async Task<List<string>> GetAvailableTagsAsync()
+        public Task<List<string>> GetAvailableTagsAsync() => GetAvailableTagsAsync(_server);
+
+        private async Task<List<string>> GetAvailableTagsAsync(Server? server)
         {
-            if (!IsEnabled)
+            if (!IsEnabled || server is null)
             {
                 return new List<string>();
             }
@@ -153,12 +140,11 @@ namespace VPet.Plugin.LLMEP.Services
             try
             {
                 var cacheDuration = TimeSpan.FromMinutes(CacheDurationMinutes);
-                var tags = await _stickerService.GetCachedTagsAsync(cacheDuration);
+                var tags = await server.Service.GetCachedTagsAsync(cacheDuration);
+                if (server != _server) return new List<string>();
 
                 if (tags.Count > 0)
                 {
-                    _availableTags = tags;
-                    _tagsLastUpdate = DateTime.Now;
                     Logger.Debug("OnlineStickerManager", $"获取到 {tags.Count} 个可用标签");
                     return tags;
                 }
@@ -168,14 +154,9 @@ namespace VPet.Plugin.LLMEP.Services
                 Logger.Error("OnlineStickerManager", $"获取可用标签失败: {ex.Message}");
             }
 
-            // 内存里之前缓存过的标签优先；如果这次是首次启动就离线（内存缓存也是空的），
-            // 退化到 Temp 磁盘缓存里已经下载过的图片标签，保证离线也能随机挑一张
-            if (_availableTags != null && _availableTags.Count > 0)
-            {
-                return _availableTags;
-            }
-
-            var offlineTags = _imageCache.GetAllCachedTags();
+            // 服务实例没有缓存的标签时，使用当前图库已下载图片的标签。
+            if (server != _server) return new List<string>();
+            var offlineTags = server.Cache.GetAllCachedTags();
             if (offlineTags.Count > 0)
             {
                 Logger.Debug("OnlineStickerManager", $"服务端不可用，使用离线缓存标签: {offlineTags.Count} 个");
@@ -187,9 +168,12 @@ namespace VPet.Plugin.LLMEP.Services
         /// 根据情感搜索并显示表情包
         /// </summary>
         /// <param name="interrupt">true=顶掉当前表情包；false=当前有表情包就放弃（自动触发，连搜索都省掉）</param>
-        public async Task<bool> SearchAndDisplayStickerAsync(string emotion, List<string> additionalTags = null, bool interrupt = true)
+        public Task<bool> SearchAndDisplayStickerAsync(string emotion, List<string>? additionalTags = null, bool interrupt = true)
+            => SearchAndDisplayStickerAsync(_server, emotion, additionalTags, interrupt);
+
+        private async Task<bool> SearchAndDisplayStickerAsync(Server? server, string emotion, List<string>? additionalTags, bool interrupt)
         {
-            if (!IsEnabled)
+            if (!IsEnabled || server is null || server != _server)
             {
                 Logger.Debug("OnlineStickerManager", "在线表情包功能未启用，跳过搜索");
                 return false;
@@ -208,7 +192,8 @@ namespace VPet.Plugin.LLMEP.Services
                 searchTags.AddRange(additionalTags);
             }
 
-            string query = string.Join(", ", searchTags);
+            string separator = server.CacheScope is null ? ", " : " ";
+            string query = string.Join(separator, searchTags.Where(tag => !string.IsNullOrWhiteSpace(tag)).Select(tag => tag.Trim()));
 
             try
             {
@@ -216,7 +201,8 @@ namespace VPet.Plugin.LLMEP.Services
                 Logger.Debug("OnlineStickerManager", $"搜索查询: {query}");
 
                 // 执行搜索
-                var response = await _stickerService.SearchAsync(query, limit: 1, minScore: 0.2);
+                var response = await server.Service.SearchAsync(query, limit: 1, minScore: 0.2);
+                if (server != _server) return false;
 
                 if (response?.Success == true && response.Results?.Count > 0)
                 {
@@ -224,19 +210,21 @@ namespace VPet.Plugin.LLMEP.Services
                     Logger.Info("OnlineStickerManager", $"找到匹配的表情包: {result.Id}, 分数: {result.Score:F2}");
 
                     // 按需获取图片数据（缓存优先，未命中再向服务端请求原始二进制，不走 Base64）
-                    if (!string.IsNullOrEmpty(result.Id))
+                    if (!string.IsNullOrWhiteSpace(result.Id))
                     {
-                        var imageBytes = await GetImageBytesAsync(result.Id!, result.Tags);
+                        var tags = GetResultTags(result);
+                        var imageBytes = await GetImageBytesAsync(server, result.Id, tags);
+                        if (server != _server) return false;
 
                         // /api/image 可能因服务端 API Key 权限未开放该端点而返回 403；
                         // 退化为旧的内联 Base64 方式，保证功能不因服务端权限配置问题而中断
                         if (imageBytes == null)
                         {
                             Logger.Warning("OnlineStickerManager", $"直接下载图片失败，回退到内联 Base64 方式: {result.Id}");
-                            imageBytes = await GetImageBytesViaBase64FallbackAsync(query, result.Id!, result.Tags);
+                            imageBytes = await GetImageBytesViaBase64FallbackAsync(server, query, result.Id);
                         }
 
-                        if (imageBytes != null && await DisplayImageBytesAsync(imageBytes, interrupt))
+                        if (server == _server && IsEnabled && imageBytes != null && await DisplayImageBytesAsync(imageBytes, interrupt))
                         {
                             return true;
                         }
@@ -257,15 +245,15 @@ namespace VPet.Plugin.LLMEP.Services
             }
 
             // 服务端不可达、无匹配结果或下载失败时，尝试从本地 Temp 缓存离线检索
-            return await TryDisplayFromOfflineCacheAsync(searchTags, interrupt);
+            return server == _server && IsEnabled && await TryDisplayFromOfflineCacheAsync(server, searchTags, interrupt);
         }
 
         /// <summary>
         /// 离线兜底：服务端不可用时，按标签在本地磁盘缓存里挑一张之前缓存过的图片显示
         /// </summary>
-        private async Task<bool> TryDisplayFromOfflineCacheAsync(List<string> searchTags, bool interrupt)
+        private async Task<bool> TryDisplayFromOfflineCacheAsync(Server server, List<string> searchTags, bool interrupt)
         {
-            if (!_imageCache.TryFindOffline(searchTags, out var offlineId, out var offlineBytes) || offlineBytes == null)
+            if (!server.Cache.TryFindOffline(searchTags, out var offlineId, out var offlineBytes) || offlineBytes == null || server != _server)
             {
                 return false;
             }
@@ -296,7 +284,8 @@ namespace VPet.Plugin.LLMEP.Services
         /// <param name="interrupt">true=顶掉当前表情包；false=当前有表情包就放弃</param>
         public async Task<bool> DisplayRandomStickerAsync(bool interrupt = true)
         {
-            if (!IsEnabled)
+            var server = _server;
+            if (!IsEnabled || server is null)
             {
                 return false;
             }
@@ -311,8 +300,23 @@ namespace VPet.Plugin.LLMEP.Services
             {
                 Logger.Info("OnlineStickerManager", "开始显示随机表情包");
 
-                // 获取可用标签
-                var availableTags = await GetAvailableTagsAsync();
+                // 自建 IVS 可直接随机取图，只有旧服务或未开放该权限时才走标签搜索。
+                if (server.CacheScope is not null)
+                {
+                    var response = await server.Service.GetRandomAsync();
+                    if (server != _server || !IsEnabled) return false;
+                    var result = response?.Success == true ? response.Results?.FirstOrDefault() : null;
+                    if (result?.Id is { Length: > 0 } id)
+                    {
+                        var tags = GetResultTags(result);
+                        var bytes = CacheInlineImage(server, id, result.Base64, tags)
+                            ?? await GetImageBytesAsync(server, id, tags);
+                        if (server != _server || !IsEnabled) return false;
+                        if (bytes is not null) return await DisplayImageBytesAsync(bytes, interrupt);
+                    }
+                }
+
+                var availableTags = await GetAvailableTagsAsync(server);
                 if (availableTags.Count == 0)
                 {
                     Logger.Warning("OnlineStickerManager", "没有可用的标签");
@@ -330,7 +334,7 @@ namespace VPet.Plugin.LLMEP.Services
                 Logger.Debug("OnlineStickerManager", $"随机选择的标签: {string.Join(", ", selectedTags)}");
 
                 // 搜索并显示
-                return await SearchAndDisplayStickerAsync(selectedTags[0], selectedTags.Skip(1).ToList(), interrupt);
+                return await SearchAndDisplayStickerAsync(server, selectedTags[0], selectedTags.Skip(1).ToList(), interrupt);
             }
             catch (Exception ex)
             {
@@ -342,54 +346,76 @@ namespace VPet.Plugin.LLMEP.Services
         /// <summary>
         /// 按需获取图片数据：本地磁盘缓存命中则直接返回，否则向服务端请求原始二进制并写入缓存
         /// </summary>
-        private async Task<byte[]?> GetImageBytesAsync(string id, List<string>? tags)
+        private async Task<byte[]?> GetImageBytesAsync(Server server, string id, List<string>? tags)
         {
-            if (_imageCache.TryGet(id, out var cached))
+            if (server.Cache.TryGet(id, out var cached))
             {
                 Logger.Debug("OnlineStickerManager", $"使用本地缓存图片: {id}");
                 return cached;
             }
 
-            var (bytes, contentType) = await _stickerService.GetImageAsync(id);
+            var (bytes, contentType) = await server.Service.GetImageAsync(id);
+            if (server != _server) return null;
             if (bytes == null || bytes.Length == 0)
             {
-                Logger.Warning("OnlineStickerManager", $"下载图片失败: {id}, {_stickerService.LastError}");
+                Logger.Warning("OnlineStickerManager", $"下载图片失败: {id}, {server.Service.LastError}");
                 return null;
             }
 
-            _imageCache.Save(id, bytes, contentType, tags);
+            server.Cache.Save(id, bytes, contentType, tags);
             return bytes;
         }
 
         /// <summary>
-        /// /api/image 不可用时的兜底方案：重新搜索并请求内联 Base64 数据，取出对应 id 的图片。
-        /// 多花一次网络请求，但只在服务端未给该端点开放访问权限时才会触发。
+        /// 原图下载失败时重新搜索内联图片，优先显示同一图片，其次使用相关的备选结果。
         /// </summary>
-        private async Task<byte[]?> GetImageBytesViaBase64FallbackAsync(string query, string id, List<string>? tags)
+        private async Task<byte[]?> GetImageBytesViaBase64FallbackAsync(Server server, string query, string id)
         {
             try
             {
-                var response = await _stickerService.SearchAsync(query, limit: 5, minScore: 0.0, includeBase64: true);
-                var match = response?.Results?.FirstOrDefault(r => r.Id == id);
-                if (string.IsNullOrEmpty(match?.Base64))
-                {
-                    Logger.Warning("OnlineStickerManager", $"Base64回退未能取到图片: {id}");
+                var response = await server.Service.SearchAsync(query, limit: 5, minScore: 0.2, includeBase64: true);
+                if (server != _server || response?.Success != true || response.Results is null)
                     return null;
-                }
 
-                var base64 = match!.Base64!;
-                if (base64.Contains(","))
+                foreach (var result in response.Results.OrderByDescending(r => r.Id == id).ThenByDescending(r => r.Score))
                 {
-                    base64 = base64.Substring(base64.IndexOf(",") + 1);
+                    if (string.IsNullOrWhiteSpace(result.Id) || (result.Id != id && result.Score < 0.2))
+                        continue;
+
+                    var bytes = CacheInlineImage(server, result.Id, result.Base64, GetResultTags(result));
+                    if (bytes is not null)
+                        return bytes;
                 }
 
-                var bytes = Convert.FromBase64String(base64);
-                _imageCache.Save(id, bytes, null, tags ?? match.Tags);
-                return bytes;
+                Logger.Warning("OnlineStickerManager", $"Base64回退未能取到图片: {id}");
+                return null;
             }
             catch (Exception ex)
             {
                 Logger.Error("OnlineStickerManager", $"Base64回退失败: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static List<string> GetResultTags(SearchResult result) =>
+            (result.Tags ?? Enumerable.Empty<string>())
+                .Concat(result.Characters?.Select(character => character.Name).OfType<string>() ?? Enumerable.Empty<string>())
+                .Where(tag => !string.IsNullOrWhiteSpace(tag))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+        private static byte[]? CacheInlineImage(Server server, string id, string? base64, List<string>? tags)
+        {
+            if (string.IsNullOrWhiteSpace(base64)) return null;
+            var comma = base64.IndexOf(',');
+            try
+            {
+                var bytes = Convert.FromBase64String(base64[(comma + 1)..]);
+                if (bytes.Length == 0) return null;
+                server.Cache.Save(id, bytes, null, tags);
+                return bytes;
+            }
+            catch (FormatException)
+            {
                 return null;
             }
         }
@@ -473,15 +499,16 @@ namespace VPet.Plugin.LLMEP.Services
         /// </summary>
         public async Task<(int totalImages, int indexedImages)> GetStatsAsync()
         {
-            if (!IsEnabled)
+            var server = _server;
+            if (!IsEnabled || server is null)
             {
                 return (0, 0);
             }
 
             try
             {
-                var stats = await _stickerService.GetStatsAsync();
-                if (stats?.Success == true)
+                var stats = await server.Service.GetStatsAsync();
+                if (server == _server && stats?.Success == true)
                 {
                     return (stats.TotalImages, stats.IndexedImages);
                 }
@@ -496,7 +523,16 @@ namespace VPet.Plugin.LLMEP.Services
 
         public void Dispose()
         {
-            _stickerService?.Dispose();
+            Server? server;
+            lock (_configurationLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                server = _server;
+                _server = null;
+                IsEnabled = false;
+            }
+            server?.Service.Dispose();
             Logger.Info("OnlineStickerManager", "在线表情包管理器已释放");
         }
     }

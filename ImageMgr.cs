@@ -299,7 +299,12 @@ namespace VPet.Plugin.LLMEP
             // 检查在线表情包设置是否改变
             bool onlineStickerChanged = !settings.OnlineSticker.Equals(newSettings.OnlineSticker);
 
-            settings = newSettings.Clone();
+            var nextSettings = newSettings.Clone();
+            if (onlineStickerChanged)
+            {
+                onlineStickerManager?.UpdateConfiguration(nextSettings.OnlineSticker);
+            }
+            settings = nextSettings;
 
             // 如果表情包启用状态改变，重新加载图片
             if (needReloadImages)
@@ -348,13 +353,6 @@ namespace VPet.Plugin.LLMEP
             if (bubbleTriggerChanged)
             {
                 LogMessage($"气泡触发设置已更改：{(settings.UseBubbleTrigger ? $"启用（概率: {settings.BubbleTriggerProbability}%）" : "禁用")}");
-            }
-
-            // 如果在线表情包设置改变，更新配置
-            if (onlineStickerChanged)
-            {
-                LogMessage("在线表情包设置已更改，更新配置");
-                UpdateOnlineStickerManager();
             }
 
             // 配置时间触发器（根据插件启用状态和时间触发开关）
@@ -1886,11 +1884,7 @@ namespace VPet.Plugin.LLMEP
             {
                 LogMessage("开始初始化在线表情包管理器");
 
-                // 创建在线表情包管理器
-                onlineStickerManager = new OnlineStickerManager(this);
-
-                // 应用当前设置
-                UpdateOnlineStickerManager();
+                onlineStickerManager = new OnlineStickerManager(this, settings.OnlineSticker);
 
                 LogMessage("在线表情包管理器初始化完成");
             }
@@ -1898,38 +1892,6 @@ namespace VPet.Plugin.LLMEP
             {
                 LogMessage($"初始化在线表情包管理器失败: {ex.Message}");
                 LogMessage($"堆栈跟踪: {ex.StackTrace}");
-            }
-        }
-
-        /// <summary>
-        /// 更新在线表情包管理器配置
-        /// </summary>
-        private void UpdateOnlineStickerManager()
-        {
-            try
-            {
-                if (onlineStickerManager == null)
-                {
-                    LogMessage("在线表情包管理器未初始化，跳过配置更新");
-                    return;
-                }
-
-                var onlineSettings = settings.OnlineSticker;
-                onlineStickerManager.UpdateConfiguration(
-                    onlineSettings.IsEnabled,
-                    onlineSettings.UseBuiltInCredentials,
-                    onlineSettings.ServiceUrl,
-                    onlineSettings.ApiKey,
-                    onlineSettings.TagCount,
-                    onlineSettings.CacheDurationMinutes,
-                    onlineSettings.DisplayDurationSeconds
-                );
-
-                LogMessage($"在线表情包管理器配置已更新: 启用={onlineSettings.IsEnabled}");
-            }
-            catch (Exception ex)
-            {
-                LogMessage($"更新在线表情包管理器配置失败: {ex.Message}");
             }
         }
 

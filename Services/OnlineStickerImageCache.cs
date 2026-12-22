@@ -53,9 +53,15 @@ namespace VPet.Plugin.LLMEP.Services
 
         private readonly Random _random = new();
 
-        public OnlineStickerImageCache()
+        public OnlineStickerImageCache() : this(null)
         {
-            _cacheDir = Path.Combine(Path.GetTempPath(), "VPetLLM_OnlineStickerCache");
+        }
+
+        internal OnlineStickerImageCache(string? serviceUrl)
+        {
+            var root = Path.Combine(Path.GetTempPath(), "VPetLLM_OnlineStickerCache");
+            _cacheDir = serviceUrl is null ? root : Path.Combine(root, "custom",
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(serviceUrl))));
             Directory.CreateDirectory(_cacheDir);
             _indexPath = Path.Combine(_cacheDir, "index.dat");
             LoadIndex();

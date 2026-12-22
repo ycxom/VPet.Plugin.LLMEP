@@ -1,7 +1,10 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -20,6 +23,7 @@ namespace VPet.Plugin.LLMEP.Services
         private readonly string _baseUrl;
         private readonly string? _apiKey;
         private readonly bool _useBuiltInCredentials;
+        private volatile bool _preferBearer;
         private List<string>? _cachedTags;
         private DateTime _cacheTime = DateTime.MinValue;
 
@@ -27,45 +31,96 @@ namespace VPet.Plugin.LLMEP.Services
 
         public OnlineStickerService(string baseUrl, string? apiKey = null, bool useBuiltInCredentials = true)
         {
-            _baseUrl = baseUrl.TrimEnd('/');
-            _apiKey = apiKey;
+            _baseUrl = NormalizeServiceUrl(baseUrl);
+            _apiKey = apiKey?.Trim();
             _useBuiltInCredentials = useBuiltInCredentials;
             _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
-            if (!string.IsNullOrEmpty(_apiKey))
+            if (!string.IsNullOrEmpty(_apiKey) && _useBuiltInCredentials)
             {
                 _httpClient.DefaultRequestHeaders.Add("X-API-Key", _apiKey);
             }
         }
 
-        /// <summary>
-        /// 官方内置服务把请求交给本 MOD 自带的鉴权通道；用户自填地址/凭证的
-        /// 第三方服务仍直接发送（不得套用官方协议）。
-        /// </summary>
-        private Task<HttpResponseMessage> SendAsync(HttpRequestMessage request)
+        internal static string NormalizeServiceUrl(string? baseUrl)
         {
-            if (!_useBuiltInCredentials)
-                return _httpClient.SendAsync(request);
-            return AuthenticatedServiceTransport.SendAsync(_httpClient, request);
+            var url = (baseUrl ?? "").Trim().TrimEnd('/');
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)) return url;
+            var path = uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+            return uri.AbsolutePath.TrimEnd('/').EndsWith("/api", StringComparison.Ordinal)
+                ? path[..^4] : path;
+        }
+
+        private async Task<HttpResponseMessage> SendAsync(string endpoint, string json)
+        {
+            async Task<HttpResponseMessage> SendOnceAsync(bool bearer)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, _baseUrl + endpoint)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                };
+                if (_useBuiltInCredentials)
+                    return await AuthenticatedServiceTransport.SendAsync(_httpClient, request);
+
+                if (!string.IsNullOrEmpty(_apiKey))
+                {
+                    if (bearer) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+                    else request.Headers.Add("X-API-Key", _apiKey);
+                }
+                return await _httpClient.SendAsync(request);
+            }
+
+            bool bearer = _preferBearer;
+            var response = await SendOnceAsync(bearer);
+            if (_useBuiltInCredentials || bearer || string.IsNullOrEmpty(_apiKey) || response.StatusCode != HttpStatusCode.Unauthorized)
+                return response;
+
+            try
+            {
+                // IVS 启用管理面板登录时也会用 LOGIN_REQUIRED 表示未收到凭证。
+                if (await ReadErrorCodeAsync(response) is not ("AUTH_REQUIRED" or "LOGIN_REQUIRED")) return response;
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+
+            response.Dispose();
+            response = await SendOnceAsync(true);
+            if (response.IsSuccessStatusCode) _preferBearer = true;
+            return response;
         }
 
         /// <summary>
-        /// 健康检查
-        /// 走 /api/stats 而不是 /api/health：服务端对带 API Key 的请求按 Key 的接口
-        /// 权限放行，内置 Key 没有 health 权限会被 403 ACCESS_DENIED；stats 同时要求
-        /// Key 与鉴权通道都有效，测的正是业务请求实际走的链路
+        /// 用真实的受权限控制接口检查连接，兼容只开放搜索或随机取图的自定义密钥。
         /// </summary>
         public async Task<bool> HealthCheckAsync()
         {
             try
             {
                 LastError = null;
-                var response = await PostAsync<object, StatsResponse>("/api/stats", new { });
-                if (response == null)
+                var (stats, status) = await PostWithStatusAsync<object, StatsResponse>("/api/stats", new { });
+                if (stats?.Success == true) return true;
+                if (_useBuiltInCredentials || !IsUnavailableEndpoint(status))
+                {
+                    LastError ??= string.IsNullOrEmpty(stats?.Error) ? "服务返回失败" : stats.Error;
                     return false;
-                if (!response.Success)
-                    LastError = string.IsNullOrEmpty(response.Error) ? "服务返回失败" : response.Error;
-                return response.Success;
+                }
+
+                var (search, searchStatus) = await PostWithStatusAsync<SearchRequest, SearchResponse>("/api/search",
+                    new SearchRequest { Query = "表情包", Limit = 1 });
+                if (search?.Success == true)
+                {
+                    LastError = null;
+                    return true;
+                }
+                if (!IsUnavailableEndpoint(searchStatus)) return false;
+
+                if ((await GetRandomAsync(includeBase64: false))?.Success != true) return false;
+                LastError = null;
+                return true;
             }
             catch (Exception ex)
             {
@@ -73,6 +128,9 @@ namespace VPet.Plugin.LLMEP.Services
                 return false;
             }
         }
+
+        private static bool IsUnavailableEndpoint(HttpStatusCode? status) => status is
+            HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed;
 
         /// <summary>
         /// 搜索表情包
@@ -89,7 +147,7 @@ namespace VPet.Plugin.LLMEP.Services
                     Limit = limit,
                     MinScore = minScore,
                     IncludeBase64 = includeBase64,
-                    Random = true
+                    Random = _useBuiltInCredentials && !includeBase64
                 };
 
                 Logger.Debug("OnlineStickerService", $"搜索表情包: {query}, 限制: {limit}, 最小分数: {minScore}");
@@ -112,6 +170,9 @@ namespace VPet.Plugin.LLMEP.Services
                 return null;
             }
         }
+
+        internal Task<SearchResponse?> GetRandomAsync(bool includeBase64 = true)
+            => PostAsync<object, SearchResponse>("/api/random", new { limit = 1, includeBase64 });
 
         /// <summary>
         /// 获取所有标签
@@ -153,9 +214,13 @@ namespace VPet.Plugin.LLMEP.Services
             }
 
             var response = await GetTagsAsync();
-            if (response?.Success == true && response.Tags != null)
+            if (response?.Success == true)
             {
-                _cachedTags = response.Tags;
+                _cachedTags = (response.Tags ?? Enumerable.Empty<string>())
+                    .Concat(response.Characters ?? Enumerable.Empty<string>())
+                    .Where(tag => !string.IsNullOrWhiteSpace(tag))
+                    .Select(tag => tag.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 _cacheTime = DateTime.Now;
                 Logger.Info("OnlineStickerService", $"标签缓存已更新，共 {_cachedTags.Count} 个");
                 return _cachedTags;
@@ -207,16 +272,10 @@ namespace VPet.Plugin.LLMEP.Services
         {
             try
             {
-                var url = _baseUrl + "/api/image";
-                var json = JsonSerializer.Serialize(new { id });
-
-                using var requestMessage = new HttpRequestMessage(HttpMethod.Post, url);
-                requestMessage.Content = new StringContent(json, Encoding.UTF8, "application/json");
-
-                var response = await SendAsync(requestMessage);
+                using var response = await SendAsync("/api/image", JsonSerializer.Serialize(new { id }));
                 if (!response.IsSuccessStatusCode)
                 {
-                    LastError = $"HTTP {(int)response.StatusCode}";
+                    await ReportHttpErrorAsync(response);
                     Logger.Error("OnlineStickerService", $"获取图片失败: {LastError}, id: {id}");
                     return (null, null);
                 }
@@ -241,45 +300,65 @@ namespace VPet.Plugin.LLMEP.Services
 
         private async Task<TResponse?> PostAsync<TRequest, TResponse>(string endpoint, TRequest request)
             where TResponse : class
+            => (await PostWithStatusAsync<TRequest, TResponse>(endpoint, request)).Value;
+
+        private async Task<(TResponse? Value, HttpStatusCode? Status)> PostWithStatusAsync<TRequest, TResponse>(string endpoint, TRequest request)
+            where TResponse : class
         {
             try
             {
-                var url = _baseUrl + endpoint;
-                var json = JsonSerializer.Serialize(request);
-
-                using var requestMessage = new HttpRequestMessage(HttpMethod.Post, url);
-                requestMessage.Content = new StringContent(json, Encoding.UTF8, "application/json");
-
-                var response = await SendAsync(requestMessage);
-                var responseJson = await response.Content.ReadAsStringAsync();
+                using var response = await SendAsync(endpoint, JsonSerializer.Serialize(request));
 
                 if (response.IsSuccessStatusCode)
                 {
-                    return JsonSerializer.Deserialize<TResponse>(responseJson);
+                    var value = JsonSerializer.Deserialize<TResponse>(await response.Content.ReadAsStringAsync());
+                    return (value, response.StatusCode);
                 }
 
-                LastError = $"HTTP {(int)response.StatusCode}";
-                Logger.Error("OnlineStickerService", $"HTTP请求失败: {LastError}, 响应: {responseJson}");
-                return null;
+                await ReportHttpErrorAsync(response);
+                return (null, response.StatusCode);
             }
             catch (TaskCanceledException)
             {
                 LastError = "请求超时";
                 Logger.Error("OnlineStickerService", "HTTP请求超时");
-                return null;
+                return (null, null);
             }
             catch (HttpRequestException ex)
             {
                 LastError = ex.Message;
                 Logger.Error("OnlineStickerService", $"HTTP请求异常: {ex.Message}");
-                return null;
+                return (null, ex.StatusCode);
             }
             catch (Exception ex)
             {
                 LastError = ex.Message;
                 Logger.Error("OnlineStickerService", $"请求处理异常: {ex.Message}");
-                return null;
+                return (null, null);
             }
+        }
+
+        private async Task ReportHttpErrorAsync(HttpResponseMessage response)
+        {
+            var code = await ReadErrorCodeAsync(response);
+            LastError = code is null ? $"HTTP {(int)response.StatusCode}" : $"HTTP {(int)response.StatusCode} ({code})";
+            Logger.Error("OnlineStickerService", $"HTTP请求失败: {LastError}");
+        }
+
+        private static async Task<string?> ReadErrorCodeAsync(HttpResponseMessage response)
+        {
+            try
+            {
+                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                if (json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("code", out var property) &&
+                    property.ValueKind == JsonValueKind.String && property.GetString() is { Length: > 0 and <= 48 } code &&
+                    code.All(c => char.IsAsciiLetterUpper(c) || char.IsAsciiDigit(c) || c == '_')) return code;
+            }
+            catch (JsonException)
+            {
+                // 反向代理可能返回纯文本或 HTML。
+            }
+            return null;
         }
 
         public void Dispose()
@@ -303,7 +382,7 @@ namespace VPet.Plugin.LLMEP.Services
         public bool IncludeBase64 { get; set; } = false;
 
         [JsonPropertyName("random")]
-        public bool Random { get; set; } = true;
+        public bool Random { get; set; }
     }
 
     public class SearchResponse
@@ -332,6 +411,9 @@ namespace VPet.Plugin.LLMEP.Services
         [JsonPropertyName("tags")]
         public List<string> Tags { get; set; } = new();
 
+        [JsonPropertyName("characters")]
+        public List<StickerCharacter>? Characters { get; set; }
+
         [JsonPropertyName("score")]
         public double Score { get; set; }
 
@@ -342,6 +424,12 @@ namespace VPet.Plugin.LLMEP.Services
         public string? Base64 { get; set; }
     }
 
+    public class StickerCharacter
+    {
+        [JsonPropertyName("name")]
+        public string? Name { get; set; }
+    }
+
     public class TagsResponse
     {
         [JsonPropertyName("success")]
@@ -349,6 +437,9 @@ namespace VPet.Plugin.LLMEP.Services
 
         [JsonPropertyName("tags")]
         public List<string> Tags { get; set; } = new();
+
+        [JsonPropertyName("characters")]
+        public List<string>? Characters { get; set; }
 
         [JsonPropertyName("error")]
         public string? Error { get; set; }
